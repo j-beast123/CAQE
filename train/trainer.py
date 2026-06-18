@@ -42,7 +42,7 @@ class Trainer:
 
     @torch.no_grad()
     def warm_start(self) -> int:
-        """Collects z_e = Encoder(h) + Projection(h) samples and runs K-Means init."""
+        """Collects z_e = Encoder(h) samples and runs K-Means init."""
         self.model.eval()
         z_e_samples = []
         target_n = self.cfg["warm_start_samples"]
@@ -52,7 +52,7 @@ class Trainer:
         for hidden, _ in self.train_loader:
             hidden = hidden.to(self.device)
             vqvae = self.model.vqvae
-            z_e = vqvae.encoder(hidden) + vqvae.projection(hidden)
+            z_e = vqvae.encoder(hidden)
 
             remaining = target_n - collected
             z_e_samples.append(z_e[:remaining].cpu())
@@ -245,13 +245,6 @@ class Trainer:
         noise_std = weight.data.std() * 0.01
         for k in dead:
             weight.data[k] = source + torch.randn_like(source) * noise_std
-
-        # seed EMA buffers for reinitialized codes
-        # so the next EMA update starts from the reinitialized codebook values, not from the stale near-zero state
-        quantizer = self.model.vqvae.quantizer
-        if quantizer.ema_gamma is not None:
-            quantizer.ema_embed_avg[dead] = weight.data[dead]
-            quantizer.ema_cluster_size[dead] = 1.0
 
         # reset Adam moments for reinitialized codes
         # so the next optimizer step starts fresh, not from the stale gradient history of the dead vectors

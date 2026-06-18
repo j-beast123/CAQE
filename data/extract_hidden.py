@@ -16,7 +16,14 @@ class BaseHiddenExtractor(ABC):
 
     Handles model loading, tokenization, and chunk saving as shared logic.
     """
-    def __init__(self, model_key: str, model_hf_id: str, preprocess_config: dict):
+    def __init__(
+        self,
+        model_key: str,
+        model_hf_id: str,
+        preprocess_config: dict,
+        debug: bool = False,
+        debug_samples: int = 5,
+    ):
         self.model_key = model_key      # backbone (e.g., "bert")
         self.model_hf_id = model_hf_id  # HuggingFace model path (e.g., "bert-base-uncased")
 
@@ -26,6 +33,11 @@ class BaseHiddenExtractor(ABC):
         self.chunk_size = preprocess_config["chunk_size"]                      # samples per .pt chunk file
 
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.debug = debug
+        self.debug_samples = debug_samples
+        self._debug_tokenization_printed = False
+        self._debug_examples_printed = False
+        self._debug_texts = None
 
         self.tokenizer = None  # loaded lazily on extract()
         self.model = None
@@ -58,6 +70,71 @@ class BaseHiddenExtractor(ABC):
         # attention_mask[i, j]: 1 for real tokens, 0 for padding
         return encoded["input_ids"], encoded["attention_mask"]
 
+    def _debug_tokenized_batch(self, texts: list[str], input_ids: torch.Tensor, attention_mask: torch.Tensor) -> None:
+        if not self.debug or self._debug_tokenization_printed:
+            return
+
+        print(f"\n[debug] Tokenization check for {self.model_key}")
+        for i, text in enumerate(texts[:self.debug_samples]):
+            valid_len = int(attention_mask[i].sum().item())
+            ids = input_ids[i, :valid_len].tolist()
+            tokens = self.tokenizer.convert_ids_to_tokens(ids)
+            truncated = valid_len == self.tokenizer_max_length
+            print(f"  sentence#{i:04d} chars={len(text)} tokens={valid_len} truncated={truncated}")
+            print(f"    text  : {text}")
+            print(f"    tokens: {tokens[:self.tokenizer_max_length]}")
+
+        self._debug_tokenization_printed = True
+
+    def _debug_hidden_rows(self, data: dict) -> None:
+        if not self.debug:
+            return
+
+        hidden = data["hidden"]
+        finite = torch.isfinite(hidden)
+        print(
+            f"[debug] Hidden sanity for {self.model_key}: "
+            f"shape={tuple(hidden.shape)} dtype={hidden.dtype} "
+            f"finite={finite.all().item()} "
+            f"mean={hidden.mean().item():.6f} std={hidden.std().item():.6f} "
+            f"min={hidden.min().item():.6f} max={hidden.max().item():.6f}"
+        )
+
+        if self._debug_examples_printed:
+            return
+
+        sentence_ids = data.get("sentence_ids")
+        target_ids = data.get("target_token_ids")
+        token_positions = data.get("token_positions")
+        hidden_positions = data.get("hidden_positions")
+        if sentence_ids is None or target_ids is None:
+            return
+
+        row_count = min(self.debug_samples, sentence_ids.numel())
+        print(f"[debug] First hidden rows for {self.model_key}")
+        for row_idx in range(row_count):
+            sid = int(sentence_ids[row_idx].item())
+            target_id = int(target_ids[row_idx].item())
+            target_token = self.tokenizer.convert_ids_to_tokens([target_id])[0]
+            token_pos = int(token_positions[row_idx].item()) if token_positions is not None else None
+            hidden_pos = int(hidden_positions[row_idx].item()) if hidden_positions is not None else None
+            sentence = ""
+            if self._debug_texts is not None and sid < len(self._debug_texts):
+                sentence = self._debug_texts[sid]
+
+            pos_text = f"token_pos={token_pos}"
+            if hidden_pos is not None:
+                pos_text += f" hidden_pos={hidden_pos}"
+            vector = hidden[row_idx]
+            print(
+                f"  row#{row_idx}: sent_id={sid} target={target_token!r}/{target_id} "
+                f"{pos_text} norm={vector.norm().item():.6f}"
+            )
+            if sentence:
+                print(f"    sentence: {sentence}")
+
+        self._debug_examples_printed = True
+
     # full hidden vector extraction pipeline
     @abstractmethod
     def extract(self, texts: list[str], out_dir: Path):
@@ -68,6 +145,7 @@ class BaseHiddenExtractor(ABC):
         torch.save(data, out_path)
         hidden_shape = tuple(data["hidden"].shape)
         tqdm.write(f"Chunk saved: {out_path} | hidden shape={hidden_shape}")
+        self._debug_hidden_rows(data)
 
 
 class MLMHiddenExtractor(BaseHiddenExtractor):
@@ -166,6 +244,7 @@ class MLMHiddenExtractor(BaseHiddenExtractor):
 
     # runs the full extraction pipeline: tokenize -> mask -> forward -> accumulate -> save chunks
     def extract(self, texts: list[str], out_dir: Path) -> None:
+        self._debug_texts = texts if self.debug else None
         out_dir = out_dir / self.model_key
         if out_dir.exists():
             print(f"[skip] {out_dir} already exists")
@@ -188,6 +267,7 @@ class MLMHiddenExtractor(BaseHiddenExtractor):
 
             # tokenize batch
             input_ids, attention_mask = self._tokenize(batch_texts)
+            self._debug_tokenized_batch(batch_texts, input_ids, attention_mask)
 
             # generate masked examples
             masked_ids, masked_masks, target_ids, sent_ids, tok_positions = self._make_examples(
@@ -348,6 +428,7 @@ class NTPHiddenExtractor(BaseHiddenExtractor):
 
     # runs the full extraction pipeline: tokenize -> forward -> accumulate -> save chunks
     def extract(self, texts: list[str], out_dir: Path):
+        self._debug_texts = texts if self.debug else None
         out_dir = out_dir / self.model_key
         if out_dir.exists():
             print(f"[skip] {out_dir} already exists")
@@ -371,6 +452,7 @@ class NTPHiddenExtractor(BaseHiddenExtractor):
 
             # tokenize batch
             input_ids, attention_mask = self._tokenize(batch_texts)
+            self._debug_tokenized_batch(batch_texts, input_ids, attention_mask)
 
             # generate (target, h_{t-1}) pairs
             target_ids, sent_ids, tok_positions, hid_positions, batch_indices = self._make_examples(
